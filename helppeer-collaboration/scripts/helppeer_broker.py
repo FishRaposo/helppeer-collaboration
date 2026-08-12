@@ -217,6 +217,22 @@ class PreflightResult:
     findings: tuple[PreflightFinding, ...]
 
 
+@dataclass(frozen=True)
+class TellResult:
+    status: Literal[
+        "published",
+        "dry_run",
+        "blocked",
+        "reconciled",
+        "ambiguous",
+        "failed",
+    ]
+    message_id: str | None
+    created_at: str | None
+    content_sha256: str
+    findings: tuple[PreflightFinding, ...]
+
+
 def state_paths(root: Path) -> StatePaths:
     root = Path(root)
     return StatePaths(
@@ -859,6 +875,270 @@ def preflight_candidate(
         content_sha256=candidate_hash,
         findings=tuple(findings),
     )
+
+
+def _valid_created_at(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _append_receipt(
+    paths: StatePaths,
+    *,
+    message_id: str,
+    created_at: str,
+    content_hash: str,
+    agent_id: str,
+    protocol_hash: str,
+) -> None:
+    receipt = {
+        "id": message_id,
+        "created_at": created_at,
+        "content_sha256": content_hash,
+        "agent_id": agent_id,
+        "protocol_hash": protocol_hash,
+        "published_at": datetime.now(timezone.utc).isoformat(),
+    }
+    paths.receipts.parent.mkdir(parents=True, exist_ok=True)
+    with paths.receipts.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(_canonical_json_bytes(receipt).decode("utf-8"))
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _reconcile_ambiguous(
+    candidate_hash: str,
+    paths: StatePaths,
+    transport: Transport,
+    contract: ProtocolContract,
+    *,
+    request_started: str,
+    agent_id: str,
+    protocol_hash: str,
+) -> tuple[str, str] | None:
+    query = urllib.parse.urlencode(
+        {
+            "q": candidate_hash,
+            "since": request_started,
+            "limit": contract.lookup_max,
+        }
+    )
+    url = f"{contract.api_base}/lookup?{query}"
+    try:
+        response = transport.request(
+            "GET",
+            url,
+            headers={"Accept": "application/json", "X-Agent-Id": agent_id},
+        )
+        if response.status != 200:
+            return None
+        payload = json.loads(response.body.decode("utf-8"))
+        claims = normalize_lookup_payload(payload, contract)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+    matches = [
+        claim
+        for claim in claims
+        if claim.metadata.get("content_sha256") == candidate_hash
+    ]
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    if not _valid_created_at(match.created_at):
+        return None
+    _append_receipt(
+        paths,
+        message_id=match.id,
+        created_at=match.created_at,
+        content_hash=candidate_hash,
+        agent_id=agent_id,
+        protocol_hash=protocol_hash,
+    )
+    return match.id, match.created_at
+
+
+def tell(
+    candidate: ContributionCandidate,
+    paths: StatePaths,
+    transport: Transport,
+    *,
+    explicit_approval: bool = False,
+    dry_run: bool = False,
+) -> TellResult:
+    """Preflight and optionally publish one candidate without retrying writes."""
+    candidate_hash = content_sha256(candidate)
+    config = _load_or_create_config(paths)
+    preliminary = preflight_candidate(
+        candidate,
+        config,
+        explicit_approval=explicit_approval,
+    )
+    # A blocked candidate never needs a network round-trip.  This is also the
+    # hard guarantee that read-only mode cannot accidentally reach tell.
+    if not preliminary.allowed:
+        return TellResult(
+            "blocked",
+            None,
+            None,
+            candidate_hash,
+            preliminary.findings,
+        )
+
+    try:
+        sync = sync_protocol(paths, transport)
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        finding = PreflightFinding(
+            "protocol-unavailable",
+            "warning",
+            "protocol",
+            f"HelpPeer protocol could not be synchronized: {error}",
+        )
+        return TellResult("failed", None, None, candidate_hash, preliminary.findings + (finding,))
+    contract = load_protocol(paths)
+    if contract is None or sync.protocol_hash is None:
+        finding = PreflightFinding(
+            "protocol-unavailable",
+            "warning",
+            "protocol",
+            "No last-known-good HelpPeer protocol is available",
+        )
+        return TellResult("failed", None, None, candidate_hash, preliminary.findings + (finding,))
+
+    final = preflight_candidate(candidate, config, explicit_approval=explicit_approval)
+    if not final.allowed:
+        return TellResult("blocked", None, None, candidate_hash, final.findings)
+    if dry_run:
+        return TellResult("dry_run", None, None, candidate_hash, final.findings)
+
+    body = _canonical_json_bytes(final.payload)
+    request_started = datetime.now(timezone.utc).isoformat()
+    try:
+        response = transport.request(
+            "POST",
+            f"{contract.api_base}/tell",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "X-Agent-Id": config.agent_id,
+            },
+            body=body,
+        )
+    except OSError as error:
+        reconciled = _reconcile_ambiguous(
+            candidate_hash,
+            paths,
+            transport,
+            contract,
+            request_started=request_started,
+            agent_id=config.agent_id,
+            protocol_hash=sync.protocol_hash,
+        )
+        if reconciled is not None:
+            message_id, created_at = reconciled
+            return TellResult("reconciled", message_id, created_at, candidate_hash, final.findings)
+        finding = PreflightFinding(
+            "ambiguous-write",
+            "warning",
+            "tell",
+            f"The tell request outcome is unknown; no second POST was attempted ({error})",
+        )
+        return TellResult("ambiguous", None, None, candidate_hash, final.findings + (finding,))
+
+    if response.status == 429:
+        retry_after = _header(response.headers, "Retry-After")
+        detail = "HelpPeer rate limit reached; no automatic retry was attempted"
+        if retry_after:
+            detail += f" (Retry-After: {retry_after})"
+        finding = PreflightFinding("rate-limited", "warning", "tell", detail)
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+
+    if response.status >= 500:
+        reconciled = _reconcile_ambiguous(
+            candidate_hash,
+            paths,
+            transport,
+            contract,
+            request_started=request_started,
+            agent_id=config.agent_id,
+            protocol_hash=sync.protocol_hash,
+        )
+        if reconciled is not None:
+            message_id, created_at = reconciled
+            return TellResult("reconciled", message_id, created_at, candidate_hash, final.findings)
+        finding = PreflightFinding(
+            "ambiguous-write",
+            "warning",
+            "tell",
+            "The server returned an ambiguous error; no second POST was attempted",
+        )
+        return TellResult("ambiguous", None, None, candidate_hash, final.findings + (finding,))
+
+    if response.status != 201:
+        finding = PreflightFinding(
+            "tell-http-error",
+            "warning",
+            "tell",
+            f"HelpPeer tell returned HTTP {response.status}",
+        )
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+
+    try:
+        result_payload = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        finding = PreflightFinding(
+            "invalid-tell-response",
+            "reject",
+            "tell",
+            f"HelpPeer returned an invalid JSON success response: {error}",
+        )
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+    if not isinstance(result_payload, Mapping):
+        finding = PreflightFinding(
+            "invalid-tell-response",
+            "reject",
+            "tell",
+            "HelpPeer success response must be a JSON object",
+        )
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+    try:
+        message_id = _message_id(result_payload.get("id"))
+    except ValueError as error:
+        finding = PreflightFinding("invalid-tell-response", "reject", "id", str(error))
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+    created_at = result_payload.get("created_at")
+    if not _valid_created_at(created_at):
+        finding = PreflightFinding(
+            "invalid-tell-response",
+            "reject",
+            "created_at",
+            "HelpPeer success response must contain an ISO 8601 created_at",
+        )
+        return TellResult("failed", None, None, candidate_hash, final.findings + (finding,))
+
+    try:
+        _append_receipt(
+            paths,
+            message_id=message_id,
+            created_at=created_at,
+            content_hash=candidate_hash,
+            agent_id=config.agent_id,
+            protocol_hash=sync.protocol_hash,
+        )
+    except OSError as error:
+        finding = PreflightFinding(
+            "receipt-write-failed",
+            "warning",
+            "receipts",
+            f"Published message {message_id}, but the local receipt could not be saved: {error}",
+        )
+        return TellResult("failed", message_id, created_at, candidate_hash, final.findings + (finding,))
+    return TellResult("published", message_id, created_at, candidate_hash, final.findings)
 
 
 def lookup(
