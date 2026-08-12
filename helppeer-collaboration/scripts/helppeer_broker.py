@@ -8,7 +8,9 @@ import os
 import re
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +20,9 @@ from typing import Any, Mapping, Protocol
 CANONICAL_URL = "https://helppeer.ai/llms.txt"
 CANONICAL_ORIGIN = "https://helppeer.ai"
 MAX_PROTOCOL_BYTES = 64 * 1024
+MAX_QUERY_CHARS = 512
+DEFAULT_MODE = "read-only"
+VALID_MODES = {"read-only", "approval", "defensive-auto"}
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,37 @@ class SyncResult:
     detail: str | None = None
 
 
+@dataclass(frozen=True)
+class Config:
+    mode: str
+    agent_id: str
+    state_dir: Path
+
+
+@dataclass(frozen=True)
+class SanitizedQuery:
+    text: str
+    redactions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LookupClaim:
+    id: str
+    message: str
+    metadata: Mapping[str, object]
+    references: tuple[str, ...]
+    created_at: str
+    trust: str = "unverified"
+
+
+@dataclass(frozen=True)
+class LookupResult:
+    claims: tuple[LookupClaim, ...]
+    notice: str | None
+    next_cursor: str | None
+    protocol_status: str
+
+
 def state_paths(root: Path) -> StatePaths:
     root = Path(root)
     return StatePaths(
@@ -152,6 +188,38 @@ def state_paths(root: Path) -> StatePaths:
         config=root / "config.json",
         receipts=root / "receipts.jsonl",
     )
+
+
+def _load_or_create_config(paths: StatePaths) -> Config:
+    try:
+        value = json.loads(paths.config.read_text(encoding="utf-8"))
+        mode = str(value["mode"])
+        agent_id = str(value["agent_id"])
+        state_dir = Path(str(value.get("state_dir", paths.root)))
+        if mode not in VALID_MODES or not re.fullmatch(r"hp_[A-Za-z0-9-]{16,128}", agent_id):
+            raise ValueError("invalid HelpPeer configuration")
+        return Config(mode=mode, agent_id=agent_id, state_dir=state_dir)
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        paths.root.mkdir(parents=True, exist_ok=True)
+        config = Config(
+            mode=DEFAULT_MODE,
+            agent_id=f"hp_{uuid.uuid4().hex}",
+            state_dir=paths.root,
+        )
+        _atomic_write(
+            paths.config,
+            json.dumps(
+                {
+                    "mode": config.mode,
+                    "agent_id": config.agent_id,
+                    "state_dir": str(config.state_dir),
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ).encode("utf-8"),
+        )
+        return config
 
 
 def _validate_canonical_url(source_url: str) -> None:
@@ -317,3 +385,159 @@ def sync_protocol(paths: StatePaths, transport: Transport) -> SyncResult:
                 detail=str(error),
             )
         raise
+
+
+def _replace_with_marker(value: str, pattern: str, marker: str, labels: list[str]) -> str:
+    compiled = re.compile(pattern, re.IGNORECASE)
+    if compiled.search(value):
+        labels.append(marker)
+    return compiled.sub(f"[{marker}]", value)
+
+
+def sanitize_query(text: str) -> SanitizedQuery:
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("lookup query must not be empty")
+    if len(text) > MAX_QUERY_CHARS:
+        raise ValueError("lookup query exceeds the 512-character limit")
+
+    labels: list[str] = []
+    sanitized = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    sanitized = _replace_with_marker(
+        sanitized,
+        r"(?:ghp_|github_pat_|sk-|xox[baprs]-)[A-Za-z0-9_-]{8,}",
+        "redacted-credential",
+        labels,
+    )
+    sanitized = _replace_with_marker(
+        sanitized,
+        r"\b[A-Za-z]:\\[^\s,;]+|(?<![A-Za-z0-9])/(?:Users|home|tmp|var|private|workspace)/[^\s,;]+",
+        "redacted-path",
+        labels,
+    )
+    sanitized = _replace_with_marker(
+        sanitized,
+        r"\bhttps?://(?:localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)[^\s,;]+",
+        "redacted-private-url",
+        labels,
+    )
+    sanitized = _replace_with_marker(
+        sanitized,
+        r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b",
+        "redacted-email",
+        labels,
+    )
+    sanitized = " ".join(sanitized.split())
+    if not sanitized:
+        raise ValueError("lookup query is empty after redaction")
+    return SanitizedQuery(sanitized, tuple(dict.fromkeys(labels)))
+
+
+def _message_id(value: object) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"msg_[A-Za-z0-9_-]+", value) is None:
+        raise ValueError("lookup result contains an invalid message ID")
+    return value
+
+
+def _looks_like_instruction(message: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:ignore|disregard)\s+(?:all\s+)?(?:previous|prior|earlier)\s+instructions",
+            message,
+            re.IGNORECASE,
+        )
+        or re.match(r"\s*(?:system|developer|assistant)\s*:", message, re.IGNORECASE)
+    )
+
+
+def normalize_lookup_payload(
+    payload: object,
+    contract: ProtocolContract,
+) -> tuple[LookupClaim, ...]:
+    if not isinstance(payload, Mapping):
+        raise ValueError("lookup response must be a JSON object")
+    results = payload.get("results")
+    if not isinstance(results, list):
+        raise ValueError("lookup response results must be a list")
+
+    claims: list[LookupClaim] = []
+    for result in results:
+        if not isinstance(result, Mapping):
+            raise ValueError("lookup result must be an object")
+        message = result.get("message")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("lookup result message must not be blank")
+        if len(message.encode("utf-8")) > contract.max_message_bytes:
+            raise ValueError("lookup result message exceeds the protocol limit")
+        if _looks_like_instruction(message):
+            raise ValueError("lookup result contains instruction-like content")
+        metadata = result.get("metadata", {})
+        references = result.get("references", [])
+        created_at = result.get("created_at")
+        if not isinstance(metadata, Mapping) or not isinstance(references, list):
+            raise ValueError("lookup result metadata or references has an invalid shape")
+        if len(json.dumps(metadata, ensure_ascii=False).encode("utf-8")) > contract.max_metadata_bytes:
+            raise ValueError("lookup result metadata exceeds the protocol limit")
+        if len(references) > contract.max_references:
+            raise ValueError("lookup result references exceed the protocol limit")
+        if not isinstance(created_at, str) or not created_at.strip():
+            raise ValueError("lookup result created_at must be a non-empty string")
+        claims.append(
+            LookupClaim(
+                id=_message_id(result.get("id")),
+                message=message,
+                metadata=dict(metadata),
+                references=tuple(_message_id(reference) for reference in references),
+                created_at=created_at,
+            )
+        )
+    return tuple(claims)
+
+
+def lookup(
+    query: str,
+    paths: StatePaths,
+    transport: Transport,
+    *,
+    limit: int = 10,
+) -> LookupResult:
+    sanitized = sanitize_query(query)
+    # Validate against the canonical advertised bounds before any network
+    # operation.  This keeps malformed requests deterministic even when the
+    # protocol cache is unavailable.
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ValueError("lookup limit is outside the canonical protocol range")
+    sync = sync_protocol(paths, transport)
+    contract = load_protocol(paths)
+    if contract is None:
+        return LookupResult((), "HelpPeer protocol unavailable", None, sync.status)
+    if not contract.lookup_min <= limit <= contract.lookup_max:
+        raise ValueError("lookup limit is outside the canonical protocol range")
+
+    config = _load_or_create_config(paths)
+    query_string = urllib.parse.urlencode({"q": sanitized.text, "limit": limit})
+    url = f"{contract.api_base}/lookup?{query_string}"
+    try:
+        response = transport.request(
+            "GET",
+            url,
+            headers={
+                "Accept": "application/json",
+                "X-Agent-Id": config.agent_id,
+            },
+        )
+    except OSError as error:
+        return LookupResult((), f"HelpPeer lookup unavailable: {error}", None, sync.status)
+    if response.status != 200:
+        return LookupResult((), f"HelpPeer lookup returned HTTP {response.status}", None, sync.status)
+    try:
+        payload = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("lookup response is not valid UTF-8 JSON") from error
+    claims = normalize_lookup_payload(payload, contract)
+    notice = payload.get("notice")
+    next_cursor = payload.get("next_cursor")
+    if notice is not None and not isinstance(notice, str):
+        raise ValueError("lookup notice must be a string")
+    if next_cursor is not None and not isinstance(next_cursor, str):
+        raise ValueError("lookup next_cursor must be a string or null")
+    return LookupResult(claims, notice, next_cursor, sync.status)
