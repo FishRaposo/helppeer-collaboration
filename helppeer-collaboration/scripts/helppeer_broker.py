@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Literal, Mapping, Protocol
 
 
 CANONICAL_URL = "https://helppeer.ai/llms.txt"
@@ -23,6 +24,15 @@ MAX_PROTOCOL_BYTES = 64 * 1024
 MAX_QUERY_CHARS = 512
 DEFAULT_MODE = "read-only"
 VALID_MODES = {"read-only", "approval", "defensive-auto"}
+DEFAULT_MAX_MESSAGE_BYTES = 16 * 1024
+DEFAULT_MAX_METADATA_BYTES = 4 * 1024
+DEFAULT_MAX_REFERENCES = 32
+RESERVED_METADATA_KEYS = frozenset(
+    {"source_class", "security_class", "confidence", "content_sha256"}
+)
+SOURCE_CLASSES = frozenset({"public", "private", "uncertain"})
+SECURITY_CLASSES = frozenset({"not-security", "defensive", "dual-use", "offensive"})
+CONFIDENCE_LEVELS = frozenset({"observed", "verified", "speculative"})
 
 
 @dataclass(frozen=True)
@@ -176,6 +186,35 @@ class LookupResult:
     notice: str | None
     next_cursor: str | None
     protocol_status: str
+
+
+@dataclass(frozen=True)
+class ContributionCandidate:
+    message: str
+    metadata: Mapping[str, object]
+    references: tuple[str, ...]
+    source_class: Literal["public", "private", "uncertain"]
+    security_class: Literal["not-security", "defensive", "dual-use", "offensive"]
+    confidence: Literal["observed", "verified", "speculative"]
+    public_sources: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PreflightFinding:
+    code: str
+    severity: Literal["warning", "approval", "reject"]
+    field: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    allowed: bool
+    approval_required: bool
+    candidate: ContributionCandidate
+    payload: Mapping[str, object]
+    content_sha256: str
+    findings: tuple[PreflightFinding, ...]
 
 
 def state_paths(root: Path) -> StatePaths:
@@ -491,6 +530,335 @@ def normalize_lookup_payload(
             )
         )
     return tuple(claims)
+
+
+def _clean_contribution_text(value: object, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    # Keep useful newlines and tabs, but remove terminal/control characters
+    # that can corrupt JSONL receipts or terminal output.
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", " ", value).strip()
+    if not cleaned:
+        raise ValueError(f"{field} must be a non-empty string")
+    return cleaned
+
+
+def _json_normalize(value: object, field: str) -> object:
+    """Round-trip JSON data so hashes do not depend on mapping subclasses."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        normalized = json.loads(encoded)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(f"{field} must contain JSON-compatible values") from error
+    return normalized
+
+
+def normalize_candidate(raw: Mapping[str, object]) -> ContributionCandidate:
+    if not isinstance(raw, Mapping):
+        raise ValueError("contribution input must be a JSON object")
+    required = (
+        "message",
+        "metadata",
+        "references",
+        "source_class",
+        "security_class",
+        "confidence",
+        "public_sources",
+    )
+    missing = [name for name in required if name not in raw]
+    if missing:
+        raise ValueError(f"contribution is missing required fields: {', '.join(missing)}")
+
+    message = _clean_contribution_text(raw["message"], "message")
+    metadata_raw = raw["metadata"]
+    if not isinstance(metadata_raw, Mapping):
+        raise ValueError("metadata must be a JSON object")
+    if any(not isinstance(key, str) for key in metadata_raw):
+        raise ValueError("metadata keys must be strings")
+    # Classification and content hashes are broker-owned fields.  An input
+    # file cannot smuggle alternate values into the eventual tell payload.
+    metadata = {
+        key: value for key, value in metadata_raw.items() if key not in RESERVED_METADATA_KEYS
+    }
+    metadata = _json_normalize(metadata, "metadata")
+    if not isinstance(metadata, dict):  # pragma: no cover - guarded above
+        raise ValueError("metadata must be a JSON object")
+
+    references_raw = raw["references"]
+    if not isinstance(references_raw, (list, tuple)):
+        raise ValueError("references must be a list")
+    references = tuple(_message_id(reference) for reference in references_raw)
+
+    public_sources_raw = raw["public_sources"]
+    if not isinstance(public_sources_raw, (list, tuple)):
+        raise ValueError("public_sources must be a list")
+    public_sources = tuple(
+        _clean_contribution_text(source, "public_sources item") for source in public_sources_raw
+    )
+
+    source_class = raw["source_class"]
+    security_class = raw["security_class"]
+    confidence = raw["confidence"]
+    if not isinstance(source_class, str) or source_class not in SOURCE_CLASSES:
+        raise ValueError("source_class must be public, private, or uncertain")
+    if not isinstance(security_class, str) or security_class not in SECURITY_CLASSES:
+        raise ValueError(
+            "security_class must be not-security, defensive, dual-use, or offensive"
+        )
+    if not isinstance(confidence, str) or confidence not in CONFIDENCE_LEVELS:
+        raise ValueError("confidence must be observed, verified, or speculative")
+
+    return ContributionCandidate(
+        message=message,
+        metadata=metadata,
+        references=references,
+        source_class=source_class,  # type: ignore[arg-type]
+        security_class=security_class,  # type: ignore[arg-type]
+        confidence=confidence,  # type: ignore[arg-type]
+        public_sources=public_sources,
+    )
+
+
+def _candidate_document(candidate: ContributionCandidate) -> dict[str, object]:
+    return {
+        "message": candidate.message,
+        "metadata": dict(candidate.metadata),
+        "references": list(candidate.references),
+        "source_class": candidate.source_class,
+        "security_class": candidate.security_class,
+        "confidence": candidate.confidence,
+        "public_sources": list(candidate.public_sources),
+    }
+
+
+def _canonical_json_bytes(value: object) -> bytes:
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError("value cannot be represented as canonical JSON") from error
+
+
+def content_sha256(candidate: ContributionCandidate) -> str:
+    return hashlib.sha256(_canonical_json_bytes(_candidate_document(candidate))).hexdigest()
+
+
+_EMAIL_PATTERN = r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"
+_ABSOLUTE_PATH_PATTERN = (
+    r"\b[A-Za-z]:\\[^\s,;]+|(?<![A-Za-z0-9])/(?:Users|home|tmp|var|private|workspace)/[^\s,;]+"
+)
+_PRIVATE_URL_PATTERN = (
+    r"\bhttps?://(?:localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[0-1])\.)[^\s,;]*"
+)
+_CREDENTIAL_PATTERN = (
+    r"(?:ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"sk-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|"
+    r"AKIA[0-9A-Z]{16}|(?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*[^\s,;]{8,})"
+)
+_PRIVATE_KEY_PATTERN = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+
+
+def _candidate_text_fragments(candidate: ContributionCandidate) -> tuple[tuple[str, str], ...]:
+    try:
+        metadata_text = json.dumps(candidate.metadata, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        metadata_text = repr(candidate.metadata)
+    return (
+        ("message", candidate.message),
+        ("metadata", metadata_text),
+    )
+
+
+def _public_source_is_valid(source: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(source)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or parsed.username:
+            return False
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not hostname or hostname == "localhost" or hostname.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        return True
+    return not (address.is_private or address.is_loopback or address.is_link_local or address.is_reserved)
+
+
+def scan_sensitive_content(
+    candidate: ContributionCandidate,
+) -> tuple[PreflightFinding, ...]:
+    findings: list[PreflightFinding] = []
+
+    def add(code: str, severity: Literal["warning", "approval", "reject"], field: str, detail: str):
+        if not any(existing.code == code and existing.field == field for existing in findings):
+            findings.append(PreflightFinding(code, severity, field, detail))
+
+    fragments = list(_candidate_text_fragments(candidate))
+    fragments.extend(("public_sources", source) for source in candidate.public_sources)
+    for field, text in fragments:
+        if re.search(_PRIVATE_KEY_PATTERN, text, re.IGNORECASE):
+            add("private-key", "reject", field, "Private-key material must never be published")
+        if re.search(_CREDENTIAL_PATTERN, text, re.IGNORECASE):
+            add("credentials", "reject", field, "Credential-like material must never be published")
+        if re.search(_EMAIL_PATTERN, text):
+            add("private-content", "approval", field, "Email addresses require privacy approval")
+        if re.search(_ABSOLUTE_PATH_PATTERN, text):
+            add("private-content", "approval", field, "Absolute local paths require privacy approval")
+        if re.search(_PRIVATE_URL_PATTERN, text, re.IGNORECASE):
+            add("private-content", "approval", field, "Private URLs require privacy approval")
+
+    for source in candidate.public_sources:
+        if not _public_source_is_valid(source):
+            add(
+                "invalid-public-source",
+                "reject",
+                "public_sources",
+                "Public sources must use a public HTTP(S) URL without embedded credentials",
+            )
+    return tuple(findings)
+
+
+def _protocol_limits_for_config(config: Config) -> tuple[int, int, int]:
+    contract = load_protocol(state_paths(config.state_dir))
+    if contract is None:
+        return DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_METADATA_BYTES, DEFAULT_MAX_REFERENCES
+    return contract.max_message_bytes, contract.max_metadata_bytes, contract.max_references
+
+
+def preflight_candidate(
+    candidate: ContributionCandidate,
+    config: Config,
+    *,
+    explicit_approval: bool = False,
+) -> PreflightResult:
+    if not isinstance(candidate, ContributionCandidate):
+        raise ValueError("candidate must be a ContributionCandidate")
+
+    findings = list(scan_sensitive_content(candidate))
+
+    def add(
+        code: str,
+        severity: Literal["warning", "approval", "reject"],
+        field: str,
+        detail: str,
+    ) -> None:
+        if not any(existing.code == code and existing.field == field for existing in findings):
+            findings.append(PreflightFinding(code, severity, field, detail))
+
+    if candidate.source_class not in SOURCE_CLASSES:
+        add("invalid-classification", "reject", "source_class", "Unknown source classification")
+    if candidate.security_class not in SECURITY_CLASSES:
+        add("invalid-classification", "reject", "security_class", "Unknown security classification")
+    if candidate.confidence not in CONFIDENCE_LEVELS:
+        add("invalid-classification", "reject", "confidence", "Unknown confidence classification")
+
+    if candidate.security_class == "offensive":
+        add(
+            "offensive-security",
+            "reject",
+            "security_class",
+            "Offensive security techniques are never publishable",
+        )
+    elif candidate.security_class == "dual-use":
+        add(
+            "dual-use-security",
+            "approval",
+            "security_class",
+            "Dual-use security material requires explicit approval and a defensive summary",
+        )
+
+    if candidate.source_class != "public":
+        add(
+            "non-public-source",
+            "approval",
+            "source_class",
+            "Only public-source findings may be automatically published",
+        )
+    if not candidate.public_sources:
+        add(
+            "missing-public-source",
+            "approval",
+            "public_sources",
+            "At least one public verification source is required for automatic publication",
+        )
+    if candidate.confidence != "verified":
+        add(
+            "unverified-confidence",
+            "approval",
+            "confidence",
+            "Observed or speculative findings require explicit approval",
+        )
+
+    max_message_bytes, max_metadata_bytes, max_references = _protocol_limits_for_config(config)
+    if len(candidate.message.encode("utf-8")) > max_message_bytes:
+        add("message-too-large", "reject", "message", "Message exceeds the canonical protocol limit")
+    if len(candidate.references) > max_references:
+        add(
+            "too-many-references",
+            "reject",
+            "references",
+            "References exceed the canonical protocol limit",
+        )
+
+    candidate_hash = content_sha256(candidate)
+    payload_metadata = dict(candidate.metadata)
+    for key in RESERVED_METADATA_KEYS:
+        payload_metadata.pop(key, None)
+    payload_metadata.update(
+        {
+            "source_class": candidate.source_class,
+            "security_class": candidate.security_class,
+            "confidence": candidate.confidence,
+            "content_sha256": candidate_hash,
+        }
+    )
+    payload: dict[str, object] = {
+        "message": candidate.message,
+        "metadata": payload_metadata,
+        "references": list(candidate.references),
+    }
+    if len(_canonical_json_bytes(payload_metadata)) > max_metadata_bytes:
+        add("metadata-too-large", "reject", "metadata", "Metadata exceeds the canonical protocol limit")
+    if len(_canonical_json_bytes(payload)) > max_message_bytes + max_metadata_bytes + 1024:
+        add("payload-too-large", "reject", "payload", "Encoded payload exceeds conservative size limits")
+
+    if config.mode not in VALID_MODES:
+        add("invalid-mode", "reject", "mode", "Unknown publication mode")
+    elif config.mode == "read-only":
+        add("read-only-mode", "reject", "mode", "Read-only mode never permits publication")
+    elif config.mode == "approval":
+        add(
+            "approval-mode",
+            "approval",
+            "mode",
+            "Approval mode requires an explicit approval flag before publication",
+        )
+
+    if os.environ.get("HELPPEER_DISABLE_WRITE") == "1":
+        add("write-disabled", "reject", "mode", "HELPPEER_DISABLE_WRITE disables publication")
+
+    has_reject = any(finding.severity == "reject" for finding in findings)
+    approval_required = any(finding.severity == "approval" for finding in findings) and not has_reject
+    allowed = (
+        not has_reject
+        and config.mode != "read-only"
+        and (explicit_approval or not approval_required)
+    )
+    return PreflightResult(
+        allowed=allowed,
+        approval_required=approval_required,
+        candidate=candidate,
+        payload=payload,
+        content_sha256=candidate_hash,
+        findings=tuple(findings),
+    )
 
 
 def lookup(
