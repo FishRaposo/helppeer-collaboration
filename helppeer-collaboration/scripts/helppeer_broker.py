@@ -151,6 +151,29 @@ class ProtocolContract:
         )
 
 
+def _validate_contract(contract: ProtocolContract) -> None:
+    _validate_canonical_url(contract.source_url)
+    if contract.api_base != f"{CANONICAL_ORIGIN}/api":
+        raise ValueError("protocol API base must use the canonical HelpPeer origin")
+    expected_endpoints = {
+        "tell": ("POST", "/api/tell"),
+        "lookup": ("GET", "/api/lookup"),
+        "message": ("GET", "/api/messages/{id}"),
+        "stats": ("GET", "/api/stats"),
+    }
+    if dict(contract.endpoints) != expected_endpoints:
+        raise ValueError("protocol endpoints do not match the canonical HelpPeer contract")
+    if (
+        contract.max_message_bytes < 1
+        or contract.max_metadata_bytes < 1
+        or contract.max_references < 0
+        or contract.lookup_min < 1
+        or contract.lookup_max < contract.lookup_min
+        or not contract.lookup_min <= contract.lookup_default <= contract.lookup_max
+    ):
+        raise ValueError("protocol contains invalid limits")
+
+
 @dataclass(frozen=True)
 class SyncResult:
     status: str
@@ -403,9 +426,9 @@ def load_protocol(paths: StatePaths) -> ProtocolContract | None:
     try:
         value = json.loads(paths.protocol.read_text(encoding="utf-8"))
         contract = ProtocolContract.from_dict(value)
-        _validate_canonical_url(contract.source_url)
+        _validate_contract(contract)
         return contract
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
