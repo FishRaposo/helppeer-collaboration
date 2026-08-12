@@ -207,6 +207,23 @@ class TellTests(unittest.TestCase):
         self.assertEqual([request["method"] for request in transport.requests], ["GET", "POST", "GET"])
         self.assertFalse(paths.receipts.exists())
 
+    def test_stale_last_known_good_protocol_blocks_real_writes(self):
+        paths = self.make_paths()
+        write_config(paths, "defensive-auto")
+        contract = broker.parse_protocol(current_llms())
+        paths.llms.write_text(current_llms(), encoding="utf-8")
+        paths.protocol.write_text(json.dumps(contract.to_dict()), encoding="utf-8")
+        paths.metadata.write_text(json.dumps({"sha256": "old-protocol"}), encoding="utf-8")
+        transport = FakeTransport(
+            [response(b"# helppeer.ai\n", content_type="text/plain")]
+        )
+
+        result = broker.tell(candidate(), paths, transport)
+
+        self.assertEqual(result.status, "blocked")
+        self.assertTrue(any(f.code == "stale-protocol" for f in result.findings))
+        self.assertEqual([request["method"] for request in transport.requests], ["GET"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1057,6 +1057,14 @@ def tell(
             "No last-known-good HelpPeer protocol is available",
         )
         return TellResult("failed", None, None, candidate_hash, preliminary.findings + (finding,))
+    if sync.status == "using_last_known_good" and not dry_run:
+        finding = PreflightFinding(
+            "stale-protocol",
+            "reject",
+            "protocol",
+            "Writes are blocked until the canonical protocol refresh succeeds",
+        )
+        return TellResult("blocked", None, None, candidate_hash, preliminary.findings + (finding,))
 
     final = preflight_candidate(candidate, config, explicit_approval=explicit_approval)
     if not final.allowed:
