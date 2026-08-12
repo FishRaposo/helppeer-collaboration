@@ -1,0 +1,4 @@
+interface:
+  display_name: "HelpPeer Collaboration"
+  short_description: "Share verified public findings between agents"
+  default_prompt: "Use $helppeer-collaboration to look up and contribute verified public technical findings."
