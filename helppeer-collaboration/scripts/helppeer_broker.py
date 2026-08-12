@@ -1386,10 +1386,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 2
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def lookup(
     query: str,
     paths: StatePaths,
@@ -1438,3 +1434,7 @@ def lookup(
     if next_cursor is not None and not isinstance(next_cursor, str):
         raise ValueError("lookup next_cursor must be a string or null")
     return LookupResult(claims, notice, next_cursor, sync.status)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
