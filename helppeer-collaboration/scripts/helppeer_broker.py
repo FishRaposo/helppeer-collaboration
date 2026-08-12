@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import ipaddress
 import json
 import os
 import re
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -15,7 +17,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Literal, Mapping, Protocol, Sequence
 
 
 CANONICAL_URL = "https://helppeer.ai/llms.txt"
@@ -245,36 +247,82 @@ def state_paths(root: Path) -> StatePaths:
     )
 
 
-def _load_or_create_config(paths: StatePaths) -> Config:
+def default_state_dir() -> Path:
+    override = os.environ.get("HELPPEER_STATE_DIR")
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "HelpPeer" / "state"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "HelpPeer" / "state"
+    base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    return base / "helppeer"
+
+
+def _config_from_value(paths: StatePaths, value: object) -> Config:
+    if not isinstance(value, Mapping):
+        raise ValueError("HelpPeer configuration must be a JSON object")
+    mode = value.get("mode")
+    agent_id = value.get("agent_id")
+    if (
+        not isinstance(mode, str)
+        or mode not in VALID_MODES
+        or not isinstance(agent_id, str)
+        or re.fullmatch(r"hp_[A-Za-z0-9-]{16,128}", agent_id) is None
+    ):
+        raise ValueError("invalid HelpPeer configuration")
+    return Config(mode=mode, agent_id=agent_id, state_dir=paths.root)
+
+
+def _write_config(paths: StatePaths, mode: str, agent_id: str) -> Config:
+    config = Config(mode=mode, agent_id=agent_id, state_dir=paths.root)
+    _atomic_write(
+        paths.config,
+        _canonical_json_bytes(
+            {
+                "mode": config.mode,
+                "agent_id": config.agent_id,
+                "state_dir": str(config.state_dir),
+            }
+        )
+        + b"\n",
+    )
+    return config
+
+
+def load_config(paths: StatePaths) -> Config:
     try:
         value = json.loads(paths.config.read_text(encoding="utf-8"))
-        mode = str(value["mode"])
-        agent_id = str(value["agent_id"])
-        state_dir = Path(str(value.get("state_dir", paths.root)))
-        if mode not in VALID_MODES or not re.fullmatch(r"hp_[A-Za-z0-9-]{16,128}", agent_id):
-            raise ValueError("invalid HelpPeer configuration")
-        return Config(mode=mode, agent_id=agent_id, state_dir=state_dir)
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return _config_from_value(paths, value)
+    except FileNotFoundError:
         paths.root.mkdir(parents=True, exist_ok=True)
-        config = Config(
-            mode=DEFAULT_MODE,
-            agent_id=f"hp_{uuid.uuid4().hex}",
-            state_dir=paths.root,
-        )
-        _atomic_write(
-            paths.config,
-            json.dumps(
-                {
-                    "mode": config.mode,
-                    "agent_id": config.agent_id,
-                    "state_dir": str(config.state_dir),
-                },
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ).encode("utf-8"),
-        )
-        return config
+        return _write_config(paths, DEFAULT_MODE, f"hp_{uuid.uuid4().hex}")
+    except json.JSONDecodeError as error:
+        raise ValueError("HelpPeer configuration is not valid JSON") from error
+    except OSError:
+        raise
+
+
+def configure(
+    paths: StatePaths,
+    mode: Literal["read-only", "approval", "defensive-auto"],
+) -> Config:
+    if mode not in VALID_MODES:
+        raise ValueError("mode must be read-only, approval, or defensive-auto")
+    try:
+        value = json.loads(paths.config.read_text(encoding="utf-8"))
+        existing = _config_from_value(paths, value)
+        agent_id = existing.agent_id
+    except FileNotFoundError:
+        agent_id = f"hp_{uuid.uuid4().hex}"
+    except json.JSONDecodeError as error:
+        raise ValueError("HelpPeer configuration is not valid JSON") from error
+    return _write_config(paths, mode, agent_id)
+
+
+def _load_or_create_config(paths: StatePaths) -> Config:
+    return load_config(paths)
 
 
 def _validate_canonical_url(source_url: str) -> None:
@@ -1139,6 +1187,207 @@ def tell(
         )
         return TellResult("failed", message_id, created_at, candidate_hash, final.findings + (finding,))
     return TellResult("published", message_id, created_at, candidate_hash, final.findings)
+
+
+def _candidate_to_json(candidate: ContributionCandidate) -> dict[str, object]:
+    return _candidate_document(candidate)
+
+
+def _finding_to_json(finding: PreflightFinding) -> dict[str, str]:
+    return {
+        "code": finding.code,
+        "severity": finding.severity,
+        "field": finding.field,
+        "detail": finding.detail,
+    }
+
+
+def _read_json_input(value: str) -> Mapping[str, object]:
+    if value == "-":
+        import sys as _sys
+
+        text = _sys.stdin.read()
+    else:
+        text = Path(value).read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise ValueError("input must be valid JSON") from error
+    if not isinstance(parsed, Mapping):
+        raise ValueError("input must be a JSON object")
+    return parsed
+
+
+def _print_json(value: object, *, stream: Any) -> None:
+    stream.write(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+    stream.write("\n")
+
+
+def _add_state_dir_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--state-dir",
+        dest="state_dir",
+        default=argparse.SUPPRESS,
+        help="local state directory (overrides HELPPEER_STATE_DIR)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="helppeer_broker",
+        description="Safe local broker for the HelpPeer collaboration skill.",
+    )
+    parser.add_argument(
+        "--state-dir",
+        dest="state_dir",
+        default=None,
+        help="local state directory (overrides HELPPEER_STATE_DIR)",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    configure_parser = commands.add_parser("configure", help="set the local publication mode")
+    _add_state_dir_option(configure_parser)
+    configure_parser.add_argument("--mode", choices=sorted(VALID_MODES), required=True)
+
+    sync_parser = commands.add_parser("sync", help="refresh the cached canonical protocol")
+    _add_state_dir_option(sync_parser)
+
+    status_parser = commands.add_parser("status", help="show local state without network access")
+    _add_state_dir_option(status_parser)
+
+    lookup_parser = commands.add_parser("lookup", help="search untrusted HelpPeer claims")
+    _add_state_dir_option(lookup_parser)
+    lookup_parser.add_argument("--query", required=True)
+    lookup_parser.add_argument("--limit", type=int, default=10)
+
+    preflight_parser = commands.add_parser("preflight", help="validate a contribution without publishing")
+    _add_state_dir_option(preflight_parser)
+    preflight_parser.add_argument("--input", required=True, help="JSON file, or - for stdin")
+
+    tell_parser = commands.add_parser("tell", help="preflight and optionally publish a contribution")
+    _add_state_dir_option(tell_parser)
+    tell_parser.add_argument("--input", required=True, help="JSON file, or - for stdin")
+    tell_parser.add_argument("--approve", action="store_true", help="explicitly approve gated content")
+    tell_parser.add_argument("--dry-run", action="store_true", help="never issue a POST")
+    return parser
+
+
+def _status_payload(paths: StatePaths, config: Config) -> dict[str, object]:
+    protocol = load_protocol(paths)
+    metadata: object = None
+    try:
+        metadata = json.loads(paths.metadata.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        metadata = None
+    return {
+        "state_dir": str(paths.root),
+        "mode": config.mode,
+        "agent_id": config.agent_id,
+        "protocol": protocol.to_dict() if protocol is not None else None,
+        "protocol_metadata": metadata,
+        "receipts": paths.receipts.exists(),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import sys as _sys
+
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as error:
+        return int(error.code)
+
+    state_dir_value = getattr(args, "state_dir", None)
+    paths = state_paths(Path(state_dir_value) if state_dir_value else default_state_dir())
+    try:
+        if args.command == "configure":
+            config = configure(paths, args.mode)
+            _print_json(
+                {"mode": config.mode, "agent_id": config.agent_id, "state_dir": str(config.state_dir)},
+                stream=_sys.stdout,
+            )
+            return 0
+
+        if args.command == "sync":
+            result = sync_protocol(paths, UrllibTransport())
+            _print_json(asdict(result), stream=_sys.stdout)
+            return 0 if result.status != "unavailable" else 4
+
+        config = load_config(paths)
+        if args.command == "status":
+            _print_json(_status_payload(paths, config), stream=_sys.stdout)
+            return 0
+
+        if args.command == "lookup":
+            result = lookup(args.query, paths, UrllibTransport(), limit=args.limit)
+            _print_json(
+                {
+                    "claims": [
+                        {
+                            "id": claim.id,
+                            "message": claim.message,
+                            "metadata": dict(claim.metadata),
+                            "references": list(claim.references),
+                            "created_at": claim.created_at,
+                            "trust": claim.trust,
+                        }
+                        for claim in result.claims
+                    ],
+                    "notice": result.notice,
+                    "next_cursor": result.next_cursor,
+                    "protocol_status": result.protocol_status,
+                },
+                stream=_sys.stdout,
+            )
+            return 0
+
+        if args.command == "preflight":
+            candidate = normalize_candidate(_read_json_input(args.input))
+            result = preflight_candidate(candidate, config)
+            _print_json(
+                {
+                    "allowed": result.allowed,
+                    "approval_required": result.approval_required,
+                    "candidate": _candidate_to_json(result.candidate),
+                    "payload": result.payload,
+                    "content_sha256": result.content_sha256,
+                    "findings": [_finding_to_json(finding) for finding in result.findings],
+                },
+                stream=_sys.stdout,
+            )
+            return 0 if result.allowed else 3
+
+        if args.command == "tell":
+            candidate = normalize_candidate(_read_json_input(args.input))
+            result = tell(
+                candidate,
+                paths,
+                UrllibTransport(),
+                explicit_approval=args.approve,
+                dry_run=args.dry_run,
+            )
+            _print_json(
+                {
+                    "status": result.status,
+                    "message_id": result.message_id,
+                    "created_at": result.created_at,
+                    "content_sha256": result.content_sha256,
+                    "findings": [_finding_to_json(finding) for finding in result.findings],
+                },
+                stream=_sys.stdout,
+            )
+            return {"published": 0, "reconciled": 0, "dry_run": 0, "blocked": 3}.get(
+                result.status, 4
+            )
+    except (OSError, ValueError, TypeError) as error:
+        _print_json({"error": str(error), "type": type(error).__name__}, stream=_sys.stderr)
+        return 2 if isinstance(error, ValueError) else 4
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 
 
 def lookup(

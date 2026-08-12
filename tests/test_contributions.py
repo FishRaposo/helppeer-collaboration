@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .broker_loader import broker
+try:
+    from .broker_loader import broker
+except ImportError:  # unittest discover -s tests imports modules top-level
+    from broker_loader import broker
 
 
 def raw_candidate(**overrides):

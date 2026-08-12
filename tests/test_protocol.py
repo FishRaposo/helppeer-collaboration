@@ -6,8 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from .broker_loader import broker
-from .test_support import FakeTransport, current_llms
+try:
+    from .broker_loader import broker
+    from .test_support import FakeTransport, current_llms
+except ImportError:  # unittest discover -s tests imports modules top-level
+    from broker_loader import broker
+    from test_support import FakeTransport, current_llms
 
 
 def response(body: bytes, *, content_type: str = "text/plain; charset=utf-8", status: int = 200):
