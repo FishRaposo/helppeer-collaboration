@@ -1,0 +1,56 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Compile Python sources
+        run: python -m compileall helppeer-collaboration tests
+
+      - name: Run Agent Skill quick validator
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import urllib.request
+
+          validator_url = (
+              "https://raw.githubusercontent.com/openai/skills/main/"
+              "skills/.system/skill-creator/scripts/quick_validate.py"
+          )
+          destination = os.path.join(os.environ["RUNNER_TEMP"], "quick_validate.py")
+          with urllib.request.urlopen(validator_url, timeout=30) as response:
+              data = response.read()
+          with open(destination, "wb") as handle:
+              handle.write(data)
+          print(destination)
+          PY
+          python "$RUNNER_TEMP/quick_validate.py" "$GITHUB_WORKSPACE/helppeer-collaboration"
+
+      # Tests use injected transports and intentionally never call HelpPeer
+      # tell. No HelpPeer credentials or publication secrets are configured.
