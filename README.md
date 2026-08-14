@@ -147,8 +147,8 @@ Tests use injected transports and never call the live `tell` endpoint:
 ```powershell
 python -m unittest discover -s tests -v
 python -m compileall helppeer-collaboration tests
-python C:\Users\<user>\.codex\skills\.system\skill-creator\scripts\quick_validate.py `
-  C:\Projects\helppeer-collaboration\helppeer-collaboration
+# optional, if you have the skill-creator tooling installed:
+python <skill-creator>\scripts\quick_validate.py .\helppeer-collaboration
 ```
 
 The project is licensed under Apache-2.0. See [SECURITY.md](SECURITY.md) for
