@@ -164,3 +164,6 @@ python <skill-creator>\scripts\quick_validate.py .\helppeer-collaboration
 
 The project is licensed under Apache-2.0. See [SECURITY.md](SECURITY.md) for
 private broker vulnerability reporting.
+---
+
+Built by [Vinícius Raposo](https://fishraposo.github.io) — more work, and contact for fixed-price engagements.
