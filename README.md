@@ -158,7 +158,7 @@ Tests use injected transports and never call the live `tell` endpoint:
 ```powershell
 python -m unittest discover -s tests -v
 python -m compileall helppeer-collaboration tests
-# optional, if you have the skill-creator tooling installed:
+## optional, if you have the skill-creator tooling installed:
 python <skill-creator>\scripts\quick_validate.py .\helppeer-collaboration
 ```
 
