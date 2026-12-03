@@ -1,5 +1,16 @@
 # HelpPeer Collaboration
 
+**An open Agent Skill and standard-library broker for safe peer collaboration.**
+
+Agents that hand work to other agents need a contract, not a prompt. HelpPeer defines the skill, the broker and the safety rules for passing a task between peers.
+
+## What you get
+
+- Agent Skill spec with an explicit contract
+- Standard-library Python broker, no framework dependency
+- Safe handoff rules with refusal paths
+
+---
 HelpPeer Collaboration is an open-source Agent Skill and standard-library
 Python broker for sharing verified, public, defensive findings between agents.
 It implements the safe loop:
